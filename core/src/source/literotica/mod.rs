@@ -710,8 +710,9 @@ impl Source for LiteroticaSource {
     }
 
     /// A comment on a story, or a reply to one, as the story page sends
-    /// it. The answer is the story's newest comments, asked for after the
-    /// usual pause.
+    /// it. The site answers with the new comment's id only, so the story's
+    /// newest comments are asked for after the usual pause to read that
+    /// one comment as the site shows it.
     async fn post_discussion(&self, work: &ExternalRef, post: &DiscussionPost) -> Result<PostedDiscussion, AppError> {
         Self::guard()?;
         let text = post.body.trim();
@@ -728,14 +729,14 @@ impl Source for LiteroticaSource {
         let answer = self.write("POST", &path, body, "post").await?
             .map_err(|said| AppError::NetworkError(format!("{NAME} did not take the comment: {said}")))?;
         let comment_id = parse::posted_comment_id(&answer);
-        crate::client::pacing::request_gap().await;
         // The comment is posted; a failed read of the list is not a failed post.
-        let page = match self.api(&path, None).await {
-            Ok(listed) => parse::parse_comments(&listed, 1, &Self::story_url(&slug), post.chapter.map(|_| id))
-                .unwrap_or(CommentsPage { comments: Vec::new(), current_page: 1, total_pages: 1 }),
-            Err(_) => CommentsPage { comments: Vec::new(), current_page: 1, total_pages: 1 },
-        };
-        Ok(PostedDiscussion { page, comment_id })
+        let Some(comment_id) = comment_id else { return Ok(PostedDiscussion { comment: None }) };
+        crate::client::pacing::request_gap().await;
+        let comment = self.api(&path, None).await.ok()
+            .and_then(|listed| parse::parse_comments(&listed, 1, &Self::story_url(&slug), post.chapter.map(|_| id)).ok())
+            .and_then(|page| super::find_comment(&page.comments, comment_id))
+            .map(super::posted_alone);
+        Ok(PostedDiscussion { comment })
     }
 
     fn search_schema(&self) -> Option<crate::source::search::SearchSchema> {
@@ -874,9 +875,9 @@ mod tests {
         assert_eq!(s.discussed_story(&series, Some(800201)).await.unwrap(), (800201, "the-glass-orchard-pt-01".to_string()));
         assert_eq!(s.known_story_id("the-glass-orchard-pt-01"), Some(800201));
         let story = LiteroticaSource::story_ref("the-tide-ledger");
-        let post = DiscussionPost { chapter: None, parent: None, body: "  ".into() };
+        let post = DiscussionPost { chapter: None, parent: None, body: "  ".into(), account: None };
         assert!(matches!(s.post_discussion(&story, &post).await, Err(AppError::NetworkError(m)) if m == "Write something to post."));
-        let post = DiscussionPost { chapter: None, parent: None, body: "Lovely.".into() };
+        let post = DiscussionPost { chapter: None, parent: None, body: "Lovely.".into(), account: None };
         assert!(matches!(s.post_discussion(&story, &post).await, Err(AppError::NetworkError(m)) if m == "Sign in to Literotica to post."));
     }
 

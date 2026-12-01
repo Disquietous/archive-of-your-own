@@ -38,7 +38,7 @@ struct SidebarView: View {
                     item(.whatsNew, "bell.badge", "What\u{2019}s New", badge: appState.newUnviewedWorkCount)
                     item(.bookmarks, "bookmark", "Bookmarks", count: appState.bookmarkedWorkIDs.count)
                     item(.readingLists, "books.vertical", "Reading Lists", count: appState.readingLists.count)
-                    item(.stats, "chart.bar", "Reading Stats")
+                    item(.stats, "chart.bar", "Statistics")
                     // Everything that belongs to one source lives behind
                     // this: a tab per source, each with its own sidebar.
                     SidebarRow(theme: theme, icon: "square.stack.3d.up", label: "Sources",

@@ -38,6 +38,7 @@ mod records;
 mod recovery;
 mod social;
 mod sources;
+mod statistics;
 mod cloud_sync;
 mod upkeep;
 mod users;
@@ -139,7 +140,7 @@ pub struct AO3App {
     /// re-querying. Session state — never persisted, fresh per instance.
     library_searches: std::sync::Mutex<works::LibrarySearchCache>,
     /// Every source the app can read from (multi-source plan Area 4):
-    /// AO3 behind the contract, plus the rated mock. Shared across
+    /// AO3 and the other adapters behind the contract. Shared across
     /// lock/unlock like the client it wraps.
     sources: Arc<crate::source::SourceRegistry>,
     /// The content queue's worker for this instance's database. Aborted

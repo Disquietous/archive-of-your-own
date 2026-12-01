@@ -56,7 +56,9 @@ final class ReadPaneViewController: NSViewController {
              authorCollections(String), detail(String), reading(String, Int), inboxThread(UInt64),
              settings, scopeForm, scopeResults, collectionSplit,
              /// A non-AO3 source's own search form (the ScribbleHub tab).
-             sourceForm(String)
+             sourceForm(String),
+             /// The Statistics section: the picked source's details.
+             statistics
     }
 
     var renderedMode: Mode?

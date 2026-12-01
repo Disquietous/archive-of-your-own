@@ -179,6 +179,15 @@ extension ReadPaneViewController {
             detailHost = host
             pin(host)
 
+        case .statistics:
+            readerController.view.removeFromSuperview()
+            resultsController?.view.removeFromSuperview()
+            emptyHost?.removeFromSuperview()
+            let host = detailHost ?? NSHostingView(rootView: AnyView(EmptyView()))
+            host.rootView = AnyView(StatisticsSourceView(theme: theme, model: model))
+            detailHost = host
+            pin(host)
+
         case .inboxThread:
             readerController.view.removeFromSuperview()
             resultsController?.view.removeFromSuperview()

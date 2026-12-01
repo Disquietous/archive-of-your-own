@@ -392,13 +392,15 @@ final class DiscussionModel {
 
     /// "Load N more replies" — the thread page of `commentID`.
     func loadMoreReplies(_ commentID: UInt64) {
-        guard !expandingReplies.contains(commentID) else { return }
+        guard let wid = numericWorkID, !expandingReplies.contains(commentID) else { return }
+        let cid = effectiveChapterID
         expandingReplies.insert(commentID)
         let generation = loadGeneration
         Task {
             defer { if generation == loadGeneration { expandingReplies.remove(commentID) } }
             do {
-                guard let full = try await appState.bridge.fetchCommentReplies(commentId: commentID),
+                guard let full = try await appState.bridge.fetchCommentReplies(
+                          workId: wid, chapterId: cid, commentId: commentID),
                       generation == loadGeneration else { return }
                 comments = Self.replacing(commentID, with: full, in: comments)
             } catch {

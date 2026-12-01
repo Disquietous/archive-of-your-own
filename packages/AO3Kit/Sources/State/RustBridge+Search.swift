@@ -299,11 +299,13 @@ extension RustBridge {
                                        workId: workId, chapterId: chapterId)
     }
 
-    /// The replies AO3 cut off behind "N more comments in this thread" —
-    /// always a request. The comment with its full reply tree, or nil.
-    func fetchCommentReplies(commentId: UInt64) async throws -> ParsedComment? {
+    /// The replies a list left out under a comment ("N more replies"),
+    /// from the work's own source — always a request. The comment with
+    /// its full reply tree, or nil.
+    func fetchCommentReplies(workId: UInt64, chapterId: UInt64, commentId: UInt64) async throws -> ParsedComment? {
         guard let app else { throw BridgeError.notInitialized }
-        return ParsedComment.single(fromJSON: try await app.fetchCommentReplies(commentId: commentId))
+        return ParsedComment.single(fromJSON: try await app.fetchCommentReplies(
+            workId: workId, chapterId: chapterId, commentId: commentId))
     }
 
     // MARK: - Comment drafts

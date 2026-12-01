@@ -266,9 +266,19 @@ extension ListPaneViewController {
     }
 
     private func renderStats(section: MacAppModel.Section) {
-        toolbar.configure(title: "Reading Stats", sub: "Counted on device")
-        toolbar.setTrailing([])
-        showVariant(StatsView(theme: theme, model: model), section: section)
+        // Read here so the relay re-renders the header as a calculation
+        // starts, steps and lands.
+        let statistics = model.statistics
+        let sub = statistics.isCalculating ? "Calculating…"
+            : statistics.calculatedLabel.map { "Calculated \($0)" } ?? "Not calculated yet"
+        toolbar.configure(title: "Statistics", sub: sub)
+        toolbar.setLeading([])
+        let refresh = ToolButton(theme: theme, symbol: "arrow.clockwise", tooltip: "Recalculate statistics") { [model] in
+            model.statistics.refresh()
+        }
+        refresh.isEnabled = !statistics.isCalculating
+        toolbar.setTrailing([refresh])
+        showVariant(StatisticsSummaryView(theme: theme, model: model), section: section)
     }
 
     private func updateStatusBar(section: MacAppModel.Section) {

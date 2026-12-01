@@ -18,11 +18,11 @@ allowed=(
   'apps/macos/Search/WattpadSearchModel.swift:static let sourceID = "wattpad"'
 )
 
-pattern='(==|!=|\?\?|\bcase)[[:space:]]*"(ao3|scribblehub|hentaifoundry|literotica|wattpad|mockrated)"|"(ao3|scribblehub|hentaifoundry|literotica|wattpad|mockrated)"[[:space:]]*(==|!=)|\bisAO3\b|\b(ao3|scribblehub|hentaifoundry|literotica|wattpad|mockrated)Only\b|source(ID|Id|_id|Tab)?[[:space:]]*(==|!=)[[:space:]]*"'
+pattern='(==|!=|\?\?|\bcase)[[:space:]]*"(ao3|scribblehub|hentaifoundry|literotica|wattpad)"|"(ao3|scribblehub|hentaifoundry|literotica|wattpad)"[[:space:]]*(==|!=)|\bisAO3\b|\b(ao3|scribblehub|hentaifoundry|literotica|wattpad)Only\b|source(ID|Id|_id|Tab)?[[:space:]]*(==|!=)[[:space:]]*"'
 hits=$(grep -rnE "$pattern" apps packages/AO3Kit/Sources --include='*.swift' \
        | grep -v '/Generated/' || true)
 # Any remaining bare source-id literal is also a comparison in waiting.
-literals=$(grep -rnE '"(ao3|scribblehub|hentaifoundry|literotica|wattpad|mockrated)"' apps packages/AO3Kit/Sources --include='*.swift' \
+literals=$(grep -rnE '"(ao3|scribblehub|hentaifoundry|literotica|wattpad)"' apps packages/AO3Kit/Sources --include='*.swift' \
        | grep -v '/Generated/' || true)
 # Comment lines may name a source as an example.
 all=$(printf '%s\n%s\n' "$hits" "$literals" | sort -u | sed '/^$/d' \

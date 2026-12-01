@@ -3204,6 +3204,30 @@ fn test_save_comment_in_place_keeps_thread_context() {
     assert_eq!(db.comment_context(12).unwrap(), Some((w7, 70, 11)));
     assert_eq!(db.comment_context(11).unwrap(), Some((w7, 70, 10)), "parent keeps its context");
 
+    // A just-posted reply is filed alone under its cached parent, on the
+    // parent's chapter whatever its own page said; with no cached parent
+    // there is no thread to put it in.
+    let mut posted = comment(13, "ann", vec![]);
+    posted.chapter_id = Some(99);
+    assert!(db.save_reply(SOURCE_AO3, 12, &posted).unwrap());
+    assert_eq!(db.comment_context(13).unwrap(), Some((w7, 70, 12)));
+    assert!(!db.save_reply(SOURCE_AO3, 4040, &comment(14, "ann", vec![])).unwrap());
+    assert_eq!(db.comment_context(14).unwrap(), None);
+
+    // Replies loaded for a comment the list cut short: filed under it,
+    // nested as fetched, and it has none left to load.
+    let mut cut = comment(20, "ann", vec![]);
+    cut.more_replies = 2;
+    db.save_comment(w7, 70, &cut).unwrap();
+    let loaded = vec![comment(21, "bob", vec![comment(22, "ann", vec![])])];
+    assert_eq!(db.save_replies_under(SOURCE_AO3, 20, &loaded).unwrap(), Some((w7, 70)));
+    let thread = db.get_comments(w7, 70).unwrap().into_iter().find(|c| c.id == 20).unwrap();
+    assert_eq!(thread.more_replies, 0);
+    assert_eq!(thread.replies.len(), 1);
+    assert_eq!(thread.replies[0].replies[0].id, 22);
+    assert_eq!(db.save_replies_under(SOURCE_AO3, 4040, &loaded).unwrap(), None);
+    assert_eq!(db.save_replies_under("elsewhere", 20, &loaded).unwrap(), None, "ids are per source");
+
     // The whole thread is reachable from the new reply.
     let root = db.get_comment_thread(12).unwrap().expect("thread");
     assert_eq!(root.id, 10);
@@ -3602,6 +3626,16 @@ fn test_whole_work_comments_land_on_their_chapter() {
     // Re-saved by a page that doesn't name the chapter: the known id stays.
     db.save_comment(1, 0, &comment(10, None, vec![])).unwrap();
     assert_eq!(db.comment_context(10).unwrap(), Some((1, 902, 0)));
+
+    // Saved for another chapter's list (the page a chapter post redirects
+    // to can carry the whole work's comments): the chapter the comment
+    // names still wins, for it and its reply.
+    db.save_comment(1, 915, &comment(10, Some(902), vec![comment(11, None, vec![])])).unwrap();
+    db.save_comment(1, 915, &comment(20, None, vec![])).unwrap();
+    assert_eq!(db.comment_context(10).unwrap(), Some((1, 902, 0)));
+    assert_eq!(db.comment_context(11).unwrap(), Some((1, 902, 10)));
+    let other = db.get_comments(1, 915).unwrap();
+    assert_eq!(other.iter().map(|c| c.id).collect::<Vec<_>>(), vec![20]);
 }
 
 #[test]
@@ -3680,12 +3714,12 @@ fn extra_predicates_filter_stats_tags_and_dates() {
     let db = open_test_db();
     let mut a = sample_work(41);
     a.source = "rated".to_string();
-    a.url = "https://rated.mock/story/41".to_string();
+    a.url = "https://rated.example/story/41".to_string();
     a.fandoms = vec!["Dragons".into()];
     a.date_updated = "2025-03-01".into();
     let mut b = sample_work(42);
     b.source = "rated".to_string();
-    b.url = "https://rated.mock/story/42".to_string();
+    b.url = "https://rated.example/story/42".to_string();
     b.fandoms = vec!["Knights".into(), "Dragons".into()];
     b.date_updated = "2025-06-15".into();
     let c = sample_work(43); // AO3, no stats
@@ -3716,13 +3750,13 @@ fn rated_source_work_keeps_stats_and_review_stars() {
     use crate::models::Comment;
     let db = open_test_db();
     let mut work = sample_work(31);
-    work.source = "mockrated".to_string();
-    work.url = "https://rated.mock/story/31".to_string();
+    work.source = "rated".to_string();
+    work.url = "https://rated.example/story/31".to_string();
     work.kudos = None;
     let row = db.save_work(&work).unwrap();
 
-    let rating = db.ensure_field("mockrated", "rating", "Rating", "num", 1).unwrap();
-    let count = db.ensure_field("mockrated", "rating_count", "Ratings", "num", 2).unwrap();
+    let rating = db.ensure_field("rated", "rating", "Rating", "num", 1).unwrap();
+    let count = db.ensure_field("rated", "rating_count", "Ratings", "num", 2).unwrap();
     db.set_work_stats(row, &[
         WorkStat { field_id: rating, num_value: Some(4.6), text_value: None },
         WorkStat { field_id: count, num_value: Some(312.0), text_value: None },
@@ -3747,7 +3781,7 @@ fn rated_source_work_keeps_stats_and_review_stars() {
     assert_eq!(back[0].rating, Some(5));
     let source: String = db.conn.query_row(
         "SELECT source FROM comments WHERE external_id = '90310001'", [], |r| r.get(0)).unwrap();
-    assert_eq!(source, "mockrated", "a review is filed under its work's source, never AO3");
+    assert_eq!(source, "rated", "a review is filed under its work's source, never AO3");
 }
 
 /// v32: a second-source commenter minted as `guest:<source>:<id>` folds
@@ -3833,7 +3867,7 @@ fn v34_puts_scribblehub_status_values_back_in_range() {
         let db = Storage::open(path.to_str().unwrap(), "k").unwrap();
         status = db.ensure_field("scribblehub", "status", "Status", "text", 6).unwrap();
         views = db.ensure_field("scribblehub", "views", "Views", "num", 3).unwrap();
-        other_source = db.ensure_field("mockrated", "status", "Status", "text", 6).unwrap();
+        other_source = db.ensure_field("rated", "status", "Status", "text", 6).unwrap();
         let values = [
             "Ongoing - Updated Nov 9, 2026", "Hiatus - Updated Nov 8, 2026", "Completed", "ongoing",
             "  COMPLETED ", "Ongoing", "Something else entirely",
@@ -3851,7 +3885,7 @@ fn v34_puts_scribblehub_status_values_back_in_range() {
         }).collect::<Vec<_>>();
         // Another source's field of the same key is not this migration's.
         let mut w = sample_work(0);
-        w.source = "mockrated".into();
+        w.source = "rated".into();
         w.external_id = "1".into();
         let other = db.save_work(&w).unwrap();
         db.set_work_stats(other, &[
@@ -3868,8 +3902,8 @@ fn v34_puts_scribblehub_status_values_back_in_range() {
     for id in &ids {
         assert_eq!(db.get_work_stats(*id).unwrap().iter().find(|s| s.field_id == views).and_then(|s| s.num_value), Some(12.0));
     }
-    let mockrated = db.resolve_work("mockrated", "1").unwrap();
-    assert_eq!(stat(&db, mockrated, other_source), s("Ongoing - whatever"));
+    let other = db.resolve_work("rated", "1").unwrap();
+    assert_eq!(stat(&db, other, other_source), s("Ongoing - whatever"));
     drop(db);
     library_file::remove_file_set(&path);
 }

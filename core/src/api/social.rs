@@ -1,20 +1,17 @@
 use super::*;
 
-/// A work from a source other than AO3 gets its discussion (reviews, or a
-/// chapter's comments) through that source's adapter; the AO3 paths stay
-/// as they are until the AO3 adapter move. None = this is an AO3 work.
-async fn fetch_discussion_elsewhere(
+/// One page of a work's discussion (reviews or comments), or of one
+/// chapter's, fetched through the work's adapter and cached under the
+/// scope asked for.
+async fn fetch_discussion(
     client: Arc<tokio::sync::RwLock<AO3Client>>,
     storage: &Arc<Mutex<Storage>>,
     registry: &crate::source::SourceRegistry,
     work_id: u64,
     chapter: Option<u64>,
     page: u32,
-) -> Result<Option<UCommentsPage>, AO3Error> {
+) -> Result<UCommentsPage, AO3Error> {
     let (source, external) = { let s = storage.lock().await; source_for_work(&s, registry, work_id)? };
-    if source.id() == SOURCE_AO3 {
-        return Ok(None);
-    }
     let cp = with_recovery(client, storage.clone(), OpKind::Fetch { label: "comments".to_string() }, RetrySafety::Idempotent,
         move |_client| {
             let (source, external) = (source.clone(), external.clone());
@@ -23,22 +20,21 @@ async fn fetch_discussion_elsewhere(
     let s = storage.lock().await;
     save_comments(&s, work_id, chapter.unwrap_or(0), &cp.comments, chapter.is_none());
     let json_comments: Vec<CommentJson> = cp.comments.into_iter().map(CommentJson::from).collect();
-    Ok(Some(UCommentsPage {
+    Ok(UCommentsPage {
         comments_json: serde_json::to_string(&json_comments).unwrap_or("[]".to_string()),
         current_page: cp.current_page,
         total_pages: cp.total_pages,
-    }))
+    })
 }
 
-/// Post to the discussion of a work at a source other than AO3 (Area
-/// 12): the work's adapter sends it and answers with the discussion as
-/// the site then shows it, which is cached like a fetch of the same scope.
-/// None for an AO3 work — or a work the library has no row for (a reply
-/// from the AO3 inbox) — whose own paths the caller then takes. A post
+/// Post to a work's discussion (Area 12) through the work's adapter. A
+/// post is a write, not a fetch: the adapter answers with the new
+/// comment alone, and that one comment is all that is cached — under the
+/// chapter it was posted to, or under the comment it replies to. A post
 /// has no natural dedup, so only a failure that provably never reached
 /// the site is retried.
 #[allow(clippy::too_many_arguments)]
-async fn post_discussion_elsewhere(
+async fn post_discussion(
     client: Arc<tokio::sync::RwLock<AO3Client>>,
     storage: &Arc<Mutex<Storage>>,
     registry: &crate::source::SourceRegistry,
@@ -47,35 +43,55 @@ async fn post_discussion_elsewhere(
     parent: Option<u64>,
     body: String,
     kind: OpKind,
-) -> Result<Option<UPostResult>, AO3Error> {
-    let (source, external) = {
+) -> Result<UPostResult, AO3Error> {
+    let (source, external, account) = {
+        let c = client.read().await;
         let s = storage.lock().await;
-        let Some(external) = s.work_ref(work_id).filter(|r| r.source != SOURCE_AO3) else { return Ok(None) };
+        seed_posting_credentials(&c, &s);
+        let external = match s.work_ref(work_id) {
+            Some(external) => external,
+            // A reply with no library work comes from the AO3 inbox,
+            // which names only the comment answered.
+            None if parent.is_some() => ExternalRef::ao3(String::new(), String::new()),
+            None => return Err(AO3Error::NotFound { message: format!("no work with id {work_id}") }),
+        };
         let Some(source) = registry.by_id(&external.source) else {
             return Err(AO3Error::NotFound { message: format!("work {work_id} is from an unknown source {}", external.source) });
         };
         check_reachable(&source)?;
-        (source, external)
+        let account = s.get_active_account_at(source.id()).ok().flatten()
+            .map(|a| a.username).filter(|name| !name.is_empty());
+        (source, external, account)
     };
     if parent.is_some() && chapter_id == 0 && source.capabilities().discussion == crate::source::DiscussionShape::Reviews {
         return Err(AO3Error::Network { message: format!("{} reviews take no replies", source.capabilities().name) });
     }
-    let post = crate::source::DiscussionPost { chapter: (chapter_id != 0).then_some(chapter_id), parent, body };
-    let posted = with_recovery(client, storage.clone(), kind, RetrySafety::AtMostOnce, move |_client| {
-        let (source, external, post) = (source.clone(), external.clone(), post.clone());
+    let post = crate::source::DiscussionPost { chapter: (chapter_id != 0).then_some(chapter_id), parent, body, account };
+    let src = source.clone();
+    let posted = with_recovery(client.clone(), storage.clone(), kind, RetrySafety::AtMostOnce, move |_client| {
+        let (source, external, post) = (src.clone(), external.clone(), post.clone());
         async move { source.post_discussion(&external, &post).await.map_err(AO3Error::from) }
     }).await?;
+    let c = client.read().await;
     let s = storage.lock().await;
-    // An accepted post whose page didn't parse leaves the cache alone.
-    if !posted.page.comments.is_empty() {
-        save_comments(&s, work_id, chapter_id, &posted.page.comments, chapter_id == 0);
+    persist_posting_credentials(&c, &s);
+    if work_id != 0 {
+        log_db("clear_comment_draft", s.clear_comment_draft(work_id, chapter_id));
     }
-    log_db("clear_comment_draft", s.clear_comment_draft(work_id, chapter_id));
-    let comment_json = posted.comment_id
-        .and_then(|id| find_comment(&posted.page.comments, id))
+    if let Some(comment) = &posted.comment {
+        match parent {
+            None => save_comments(&s, work_id, chapter_id, std::slice::from_ref(comment), false),
+            Some(parent) => match s.save_reply(source.id(), parent, comment) {
+                Ok(true) => {}
+                Ok(false) => { log_info!("comment", "Reply to {parent} posted; parent not cached, thread not updated"); }
+                Err(e) => log_db::<(), _>("save_reply", Err(e)),
+            },
+        }
+    }
+    let comment_json = posted.comment
         .map(|c| serde_json::to_string(&CommentJson::from(c)).unwrap_or_default())
         .unwrap_or_default();
-    Ok(Some(UPostResult { posted: true, comment_json }))
+    Ok(UPostResult { posted: true, comment_json })
 }
 
 // Every `blocking_*` call below runs on Swift's calling thread, never on
@@ -91,95 +107,26 @@ impl AO3App {
     }
 
     /// Post a top-level comment on a work (`chapter_id` 0) or a chapter.
-    /// The result carries the new comment as AO3 rendered it when it can be
-    /// found on the page AO3 redirected to; that page's comments are cached
-    /// like a fetch of the same scope.
+    /// The result carries the new comment as the site rendered it when the
+    /// work's adapter could pick it out; that one comment is cached.
     pub async fn post_comment(&self, work_id: u64, chapter_id: u64, comment: String) -> Result<UPostResult, AO3Error> {
         let registry = self.sources.clone();
         self.run_on_runtime(move |client, storage| async move {
-            if let Some(result) = post_discussion_elsewhere(
-                client.clone(), &storage, &registry, work_id, chapter_id, None, comment.clone(), OpKind::Comment).await? {
-                return Ok(result);
-            }
-            let number = {
-                let c = client.read().await;
-                let s = storage.lock().await;
-                seed_posting_credentials(&c, &s);
-                ao3_work_number(&s, work_id)?
-            };
-            let base = crate::source::ao3::BASE_URL;
-            let (endpoint, controller, form_page) = if chapter_id == 0 {
-                (format!("{base}/works/{number}/comments"), "works",
-                 format!("{base}/works/{number}?show_comments=true&view_adult=true"))
-            } else {
-                (format!("{base}/chapters/{chapter_id}/comments"), "chapters",
-                 format!("{base}/works/{number}/chapters/{chapter_id}?show_comments=true&view_adult=true"))
-            };
-            // A comment creates a new record with no natural dedup, so this
-            // only retries failures that are provably pre-origin (525) —
-            // never on an ambiguous timeout, which could have already posted.
-            let posted = with_recovery(client.clone(), storage.clone(), OpKind::Comment, RetrySafety::AtMostOnce,
-                move |client| {
-                    let (endpoint, controller, form_page, comment) =
-                        (endpoint.clone(), controller, form_page.clone(), comment.clone());
-                    async move {
-                        client.read().await.post_comment_direct(&endpoint, controller, &form_page, &comment)
-                            .await.map_err(AO3Error::from)
-                    }
-                }).await?;
-            let c = client.read().await;
-            let s = storage.lock().await;
-            persist_posting_credentials(&c, &s);
-            let Some(body) = posted else { return Ok(UPostResult { posted: false, comment_json: String::new() }) };
-            let page = crate::parser::parse_comments(&body).comments;
-            save_comments(&s, work_id, chapter_id, &page, false);
-            log_db("clear_comment_draft", s.clear_comment_draft(work_id, chapter_id));
-            let account = s.subscription_account().map(|a| a.username);
-            Ok(posted_result(&page, account.as_deref()))
+            post_discussion(client, &storage, &registry, work_id, chapter_id, None, comment, OpKind::Comment).await
         }).await
     }
 
     pub async fn fetch_chapter_comments(&self, work_id: u64, chapter_id: u64, page: u32) -> Result<UCommentsPage, AO3Error> {
         let registry = self.sources.clone();
         self.run_on_runtime(move |client, storage| async move {
-            if let Some(page) = fetch_discussion_elsewhere(client.clone(), &storage, &registry, work_id, Some(chapter_id), page).await? {
-                return Ok(page);
-            }
-            let number = { let s = storage.lock().await; ao3_work_number(&s, work_id)? };
-            let cp = with_recovery(client, storage.clone(), OpKind::Fetch { label: "comments".to_string() }, RetrySafety::Idempotent,
-                move |client| async move {
-                    client.read().await.fetch_comments_for_chapter(number, chapter_id, page).await.map_err(AO3Error::from)
-                }).await?;
-            let s = storage.lock().await;
-            save_comments(&s, work_id, chapter_id, &cp.comments, false);
-            let json_comments: Vec<CommentJson> = cp.comments.into_iter().map(CommentJson::from).collect();
-            Ok(UCommentsPage {
-                comments_json: serde_json::to_string(&json_comments).unwrap_or("[]".to_string()),
-                current_page: cp.current_page,
-                total_pages: cp.total_pages,
-            })
+            fetch_discussion(client, &storage, &registry, work_id, Some(chapter_id), page).await
         }).await
     }
 
     pub async fn fetch_work_comments(&self, work_id: u64, page: u32) -> Result<UCommentsPage, AO3Error> {
         let registry = self.sources.clone();
         self.run_on_runtime(move |client, storage| async move {
-            if let Some(page) = fetch_discussion_elsewhere(client.clone(), &storage, &registry, work_id, None, page).await? {
-                return Ok(page);
-            }
-            let number = { let s = storage.lock().await; ao3_work_number(&s, work_id)? };
-            let cp = with_recovery(client, storage.clone(), OpKind::Fetch { label: "comments".to_string() }, RetrySafety::Idempotent,
-                move |client| async move {
-                    client.read().await.fetch_comments_for_work(number, page).await.map_err(AO3Error::from)
-                }).await?;
-            let s = storage.lock().await;
-            save_comments(&s, work_id, 0, &cp.comments, true);
-            let json_comments: Vec<CommentJson> = cp.comments.into_iter().map(CommentJson::from).collect();
-            Ok(UCommentsPage {
-                comments_json: serde_json::to_string(&json_comments).unwrap_or("[]".to_string()),
-                current_page: cp.current_page,
-                total_pages: cp.total_pages,
-            })
+            fetch_discussion(client, &storage, &registry, work_id, None, page).await
         }).await
     }
 
@@ -208,90 +155,46 @@ impl AO3App {
     }
 
     /// Reply under a comment. `work_id`/`chapter_id` name the composer the
-    /// reply was written in, so its draft is cleared on success.
+    /// reply was written in, so its draft is cleared on success; 0/0 = a
+    /// reply from the inbox. The new reply is cached under its parent's
+    /// thread when that thread is cached, so the next view of it — inbox
+    /// or work comments — shows it without another request.
     pub async fn post_reply(&self, parent_comment_id: u64, comment: String,
                             work_id: u64, chapter_id: u64) -> Result<UPostResult, AO3Error> {
         let registry = self.sources.clone();
         self.run_on_runtime(move |client, storage| async move {
-            if let Some(result) = post_discussion_elsewhere(
-                client.clone(), &storage, &registry, work_id, chapter_id, Some(parent_comment_id), comment.clone(), OpKind::Reply).await? {
-                return Ok(result);
-            }
-            {
-                let c = client.read().await;
-                let s = storage.lock().await;
-                seed_posting_credentials(&c, &s);
-            }
-            // Same reasoning as post_comment: AtMostOnce, only 525 retries.
-            let posted = with_recovery(client.clone(), storage.clone(), OpKind::Reply, RetrySafety::AtMostOnce,
-                move |client| {
-                    let comment = comment.clone();
-                    async move {
-                        client.read().await.post_reply(parent_comment_id, &comment).await.map_err(AO3Error::from)
-                    }
-                }).await?;
-            {
-                let c = client.read().await;
-                let s = storage.lock().await;
-                persist_posting_credentials(&c, &s);
-            }
-            let Some(page) = posted else { return Ok(UPostResult { posted: false, comment_json: String::new() }) };
-            log_db("clear_comment_draft", storage.lock().await.clear_comment_draft(work_id, chapter_id));
-
-            // The reply is live on AO3. Fold it into the cached thread so the
-            // next view of that thread — inbox or work comments — shows it
-            // without another request. AO3 redirects to the thread page the
-            // reply belongs to, which normally carries the parent; when it
-            // landed on a page without it, the parent's own thread page is
-            // one fetch.
-            let mut parent = find_comment(&page, parent_comment_id);
-            if parent.is_none() {
-                let subtree = with_recovery(client.clone(), storage.clone(),
-                    OpKind::Fetch { label: "comment thread".to_string() }, RetrySafety::Idempotent,
-                    move |client| async move {
-                        client.read().await.fetch_comment_subtree(parent_comment_id).await.map_err(AO3Error::from)
-                    }).await?;
-                parent = find_comment(&subtree, parent_comment_id);
-            }
-            let account = storage.lock().await.subscription_account().map(|a| a.username);
-            let result = match parent.as_ref() {
-                Some(p) => posted_result(std::slice::from_ref(p), account.as_deref()),
-                None => UPostResult { posted: true, comment_json: String::new() },
-            };
-            match parent {
-                Some(parent) => {
-                    let s = storage.lock().await;
-                    match s.save_comment_in_place(&parent) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            log_info!("comment", "Reply to {parent_comment_id} posted; parent not cached, thread not updated");
-                        }
-                        Err(e) => log_db::<(), _>("save_comment_in_place", Err(e)),
-                    }
-                }
-                None => {
-                    log_info!("comment", "Reply to {parent_comment_id} posted; parent not found on the thread page");
-                }
-            }
-            Ok(result)
+            post_discussion(client, &storage, &registry, work_id, chapter_id, Some(parent_comment_id), comment, OpKind::Reply).await
         }).await
     }
 
-    /// The replies AO3 cut off behind "N more comments in this thread":
-    /// fetches the comment's thread page (always a request — user-initiated
-    /// only) and returns that comment with its full reply tree as
-    /// CommentJson, folded into the cache in place. Empty when the page
-    /// doesn't carry the comment.
-    pub async fn fetch_comment_replies(&self, comment_id: u64) -> Result<String, AO3Error> {
+    /// The replies a list left out under one comment ("N more replies"):
+    /// asked of the work's adapter (always a request — user-initiated
+    /// only), filed under the comment in the cache, and returned as that
+    /// comment with its full reply tree as CommentJson. `chapter_id` is
+    /// the list the comment is shown in (0 = the whole work's). Empty
+    /// when the comment isn't cached.
+    pub async fn fetch_comment_replies(&self, work_id: u64, chapter_id: u64, comment_id: u64) -> Result<String, AO3Error> {
+        let registry = self.sources.clone();
         self.run_on_runtime(move |client, storage| async move {
-            let subtree = with_recovery(client, storage.clone(),
+            let (source, external) = { let s = storage.lock().await; source_for_work(&s, &registry, work_id)? };
+            let src = source.clone();
+            let replies = with_recovery(client, storage.clone(),
                 OpKind::Fetch { label: "comment thread".to_string() }, RetrySafety::Idempotent,
-                move |client| async move {
-                    client.read().await.fetch_comment_subtree(comment_id).await.map_err(AO3Error::from)
+                move |_client| {
+                    let (source, external) = (src.clone(), external.clone());
+                    async move {
+                        source.fetch_replies(&external, (chapter_id != 0).then_some(chapter_id), comment_id)
+                            .await.map_err(AO3Error::from)
+                    }
                 }).await?;
-            let Some(found) = find_comment(&subtree, comment_id) else { return Ok(String::new()) };
-            log_db("save_comment_in_place", storage.lock().await.save_comment_in_place(&found));
-            Ok(serde_json::to_string(&CommentJson::from(found)).unwrap_or_default())
+            let s = storage.lock().await;
+            let Some((work_row, chapter)) = s.save_replies_under(source.id(), comment_id, &replies).map_err(AO3Error::from)? else {
+                return Ok(String::new());
+            };
+            let cached = s.get_comments(work_row, chapter).map_err(AO3Error::from)?;
+            Ok(find_comment(&cached, comment_id)
+                .map(|c| serde_json::to_string(&CommentJson::from(c)).unwrap_or_default())
+                .unwrap_or_default())
         }).await
     }
 
@@ -672,41 +575,7 @@ fn save_comments(s: &crate::storage::Storage, work_id: u64, chapter_id: u64, com
     log_db("save_comments", result);
 }
 
-/// The comment a post just created, found on the page AO3 redirected to:
-/// the newest (highest id — AO3 ids are sequential) comment by the posting
-/// account anywhere in `trees`.
-fn newest_by_account(trees: &[Comment], account: &str) -> Option<Comment> {
-    let mut best: Option<&Comment> = None;
-    fn walk<'a>(list: &'a [Comment], account: &str, best: &mut Option<&'a Comment>) {
-        for c in list {
-            if c.author.id.eq_ignore_ascii_case(account) && best.is_none_or(|b| c.id > b.id) {
-                *best = Some(c);
-            }
-            walk(&c.replies, account, best);
-        }
-    }
-    walk(trees, account, &mut best);
-    best.cloned()
-}
-
-fn posted_result(trees: &[Comment], account: Option<&str>) -> UPostResult {
-    let comment_json = account
-        .and_then(|a| newest_by_account(trees, a))
-        .map(|c| serde_json::to_string(&CommentJson::from(c)).unwrap_or_default())
-        .unwrap_or_default();
-    UPostResult { posted: true, comment_json }
-}
-
-/// The comment with `id` anywhere in the trees, with its replies.
-fn find_comment(comments: &[Comment], id: u64) -> Option<Comment> {
-    for c in comments {
-        if c.id == id { return Some(c.clone()); }
-        if let Some(found) = find_comment(&c.replies, id) {
-            return Some(found);
-        }
-    }
-    None
-}
+use crate::source::find_comment;
 
 fn comment_to_json(comment: &Comment) -> serde_json::Value {
     serde_json::json!({

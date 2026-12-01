@@ -498,15 +498,17 @@ impl Source for ScribbleHubSource {
             });
         }
         // The page the site sent the reader to is the discussion with the
-        // post in it. A page that doesn't parse is still an accepted post.
+        // post in it, and its address names the new comment: that comment
+        // is what the post returns. A page that doesn't parse, or doesn't
+        // name it, is still an accepted post.
         let comments = match post.chapter {
             None => parse::parse_reviews(&scraper::Html::parse_document(&out.body), &out.final_url),
             Some(chapter_id) => parse::parse_chapter_page(&out.body, chapter_id).map(|p| p.comments).unwrap_or_default(),
         };
-        Ok(super::PostedDiscussion {
-            page: CommentsPage { comments, current_page: 1, total_pages: 1 },
-            comment_id: parse::posted_comment_id(&out.final_url),
-        })
+        let comment = parse::posted_comment_id(&out.final_url)
+            .and_then(|id| super::find_comment(&comments, id))
+            .map(super::posted_alone);
+        Ok(super::PostedDiscussion { comment })
     }
 
     /// The site header's live search in users mode: POST admin-ajax
@@ -645,7 +647,7 @@ mod tests {
         assert!(s.resolve("https://www.scribblehub.com/profile/51230/quill_and_tide/").is_none());
         assert!(s.resolve("https://www.scribblehub.com/series/abc/").is_none());
         assert!(s.resolve("https://archiveofourown.org/works/700412").is_none());
-        assert!(s.resolve("https://rated.mock/story/1").is_none());
+        assert!(s.resolve("https://rated.example/story/1").is_none());
     }
 
     #[test]

@@ -177,13 +177,14 @@ mod tests {
     async fn work_controls_follow_the_shape_and_the_stored_row() {
         let reg = registry().await;
         let s = Storage::open_in_memory("k").unwrap();
-        let rated = s.ensure_work_stub(&ExternalRef { source: "mockrated".into(), external_id: "1".into(), url: "https://rated.mock/story/1".into() }, "t").unwrap();
+        let rated = s.ensure_work_stub(&ExternalRef { source: "scribblehub".into(), external_id: "1".into(), url: "https://www.scribblehub.com/series/1/".into() }, "t").unwrap();
         let c = resolve_work_controls(&s, &reg, rated).unwrap();
-        assert_eq!(c.site_url.as_deref(), Some("https://rated.mock/story/1"));
-        assert_eq!(c.reaction, ReactionControl::StarRating { max: 5, mine: None, average: None, gate: Gate::Enabled });
+        assert_eq!(c.site_url.as_deref(), Some("https://www.scribblehub.com/series/1/"));
+        assert_eq!(c.reaction, ReactionControl::StarRating { max: 5, mine: None, average: None,
+                                                              gate: Gate::Disabled { reason: "Sign in to rate".to_string() } });
 
         // The site average rides on the control, one decimal.
-        let field = s.ensure_field("mockrated", crate::source::STAT_SITE_RATING, "Rating", "num", 1).unwrap();
+        let field = s.ensure_field("scribblehub", crate::source::STAT_SITE_RATING, "Rating", "num", 1).unwrap();
         s.set_work_stats(rated, &[crate::storage::WorkStat { field_id: field, num_value: Some(4.14), text_value: None }]).unwrap();
         assert!(matches!(resolve_work_controls(&s, &reg, rated).unwrap().reaction,
                          ReactionControl::StarRating { average: Some(ref a), .. } if a == "4.1"));
@@ -191,7 +192,7 @@ mod tests {
         assert!(c.chapter_comments);
         assert_eq!(c.subscribe, Gate::Hidden);
         assert_eq!(c.remote_bookmark, Gate::Hidden);
-        assert_eq!(c.vocabulary.refresh, "Refresh from Rated Mock");
+        assert_eq!(c.vocabulary.refresh, "Refresh from ScribbleHub");
 
         // The row remembers the reader's own value; clearing forgets it.
         s.set_work_reaction(rated, 4).unwrap();

@@ -10,14 +10,12 @@
 //!
 //! The AO3 adapter (`ao3.rs`) wraps the existing AO3 client rather than
 //! moving its code: that move waits until AO3 is reachable again and its
-//! request path can be re-verified live. The rated mock (`mock_rated.rs`)
-//! exercises the second set of shapes offline.
+//! request path can be re-verified live.
 
 pub mod ao3;
 pub mod hentaifoundry;
 pub mod literotica;
 pub mod local;
-pub mod mock_rated;
 pub mod scribblehub;
 pub mod search;
 pub mod wattpad;
@@ -279,16 +277,38 @@ pub struct DiscussionPost {
     pub parent: Option<u64>,
     /// What the reader wrote, as plain text.
     pub body: String,
+    /// The name of the account posting at this source, when one is
+    /// signed in — for a site that answers with a page of comments and
+    /// leaves the adapter to pick out the reader's own.
+    pub account: Option<String>,
 }
 
 /// A post the site accepted.
 #[derive(Debug, Clone)]
 pub struct PostedDiscussion {
-    /// The discussion as the site shows it after the post (the page it
-    /// answered with), cached like a fetch of the same scope.
-    pub page: crate::models::CommentsPage,
-    /// The new comment's id when the site named it.
-    pub comment_id: Option<u64>,
+    /// The new comment alone, as the site shows it, without replies. Each
+    /// adapter picks it out of whatever its site answered with; nothing
+    /// else from that answer is kept. None when it could not be told
+    /// apart — the post still went through.
+    pub comment: Option<crate::models::Comment>,
+}
+
+/// The comment with `id` anywhere in `trees`, with its replies.
+pub fn find_comment(trees: &[crate::models::Comment], id: u64) -> Option<crate::models::Comment> {
+    for c in trees {
+        if c.id == id { return Some(c.clone()); }
+        if let Some(found) = find_comment(&c.replies, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// A just-posted comment as `PostedDiscussion` carries it: alone.
+pub fn posted_alone(mut comment: crate::models::Comment) -> crate::models::Comment {
+    comment.replies.clear();
+    comment.more_replies = 0;
+    comment
 }
 
 /// What a follow watches at a source (Area 9): the update check asks the
@@ -617,6 +637,18 @@ pub trait Source: Send + Sync {
         Err(AppError::NetworkError(format!("{} has no discussion to fetch", self.capabilities().name)))
     }
 
+    /// Every reply under one comment of the work's discussion, for a
+    /// comment listed with replies still to load (`more_replies`): the
+    /// complete set, nested as the site threads them. `chapter` is the
+    /// list the comment was shown in. One user-asked fetch. Default: the
+    /// source lists every reply with its comment.
+    async fn fetch_replies(&self, work: &ExternalRef, chapter: Option<u64>, comment_id: u64)
+        -> Result<Vec<crate::models::Comment>, AppError>
+    {
+        let _ = (work, chapter, comment_id);
+        Err(AppError::NetworkError(format!("{} has no further replies to fetch", self.capabilities().name)))
+    }
+
     /// The page the user signs in on, for `SignInShape::Site`.
     fn site_sign_in(&self) -> Option<SiteSignIn> { None }
 
@@ -657,10 +689,11 @@ pub trait Source: Send + Sync {
         Gate::when(caps.discussion_posts && caps.discussion != DiscussionShape::None, signed_in, "Sign in to post")
     }
 
-    /// Post to a work's discussion and return it as the site then shows
-    /// it. A post creates a record with no natural dedup, so callers
-    /// never retry one that may have reached the site. Default: none —
-    /// AO3's own posting paths stay in the client until the AO3Source move.
+    /// Post to a work's discussion and return the new comment as the site
+    /// then shows it. A post is a write, not a fetch: whatever else the
+    /// site's answer lists is not returned and never cached. A post
+    /// creates a record with no natural dedup, so callers never retry one
+    /// that may have reached the site. Default: none.
     async fn post_discussion(&self, work: &ExternalRef, post: &DiscussionPost) -> Result<PostedDiscussion, AppError> {
         let _ = (work, post);
         Err(AppError::NetworkError(format!("{} takes no posts through this path", self.capabilities().name)))
@@ -759,7 +792,6 @@ mod tests {
             Arc::new(hentaifoundry::HentaiFoundrySource::new(client.clone())),
             Arc::new(literotica::LiteroticaSource::new(client.clone())),
             Arc::new(wattpad::WattpadSource::new(client)),
-            Arc::new(mock_rated::MockRatedSource::new()),
         ];
         for s in &sources {
             let schema = s.search_schema();
@@ -771,22 +803,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registry_resolves_by_link_and_id() {
+    #[tokio::test]
+    async fn registry_resolves_by_link_and_id() {
+        let client = Arc::new(tokio::sync::RwLock::new(crate::source::ao3::AO3Client::new_direct().await.unwrap()));
         let reg = SourceRegistry::new(vec![
-            Arc::new(mock_rated::MockRatedSource::new()),
+            Arc::new(scribblehub::ScribbleHubSource::new(client)),
         ]);
-        assert!(reg.by_id("mockrated").is_some());
+        assert!(reg.by_id("scribblehub").is_some());
         assert!(reg.by_id("nope").is_none());
-        let (s, r) = reg.resolve("  https://rated.mock/story/2  ").unwrap();
-        assert_eq!(s.id(), "mockrated");
+        let (s, r) = reg.resolve("  https://www.scribblehub.com/series/2/  ").unwrap();
+        assert_eq!(s.id(), "scribblehub");
         assert_eq!(r.external_id, "2");
         assert!(reg.resolve("https://example.com/x").is_none());
     }
 
-    #[test]
-    fn capabilities_are_shapes_not_flags() {
-        let caps = mock_rated::MockRatedSource::new().capabilities().clone();
+    #[tokio::test]
+    async fn capabilities_are_shapes_not_flags() {
+        let client = Arc::new(tokio::sync::RwLock::new(crate::source::ao3::AO3Client::new_direct().await.unwrap()));
+        let caps = scribblehub::ScribbleHubSource::new(client).capabilities().clone();
         assert_eq!(caps.reaction, ReactionShape::StarRating { max: 5 });
         assert_eq!(caps.discussion, DiscussionShape::Reviews);
         assert!(caps.chapter_comments);
@@ -806,8 +840,8 @@ mod tests {
         assert!(!session_logged_in("ao3", jar));
         assert!(session_logged_in("ao3", "_otwarchive_session=a; remember_user_token=t"));
         assert_eq!(session_part("ao3", "_otwarchive_session=a; cf_clearance=c"), "_otwarchive_session=a");
-        assert_eq!(session_origin("mockrated"), None);
-        assert_eq!(session_part("mockrated", jar), "");
+        assert_eq!(session_origin(local::SOURCE_ID), None);
+        assert_eq!(session_part(local::SOURCE_ID, jar), "");
     }
 
     #[tokio::test]
@@ -818,20 +852,17 @@ mod tests {
         let sh = scribblehub::ScribbleHubSource::new(client);
         assert_eq!(sh.reaction_gate(false), Gate::Disabled { reason: "Sign in to rate".to_string() });
         assert_eq!(sh.reaction_gate(true), Gate::Enabled);
-        // The mock has no login and rates anyway, so the control is exercised offline.
-        assert_eq!(mock_rated::MockRatedSource::new().reaction_gate(false), Gate::Enabled);
-        // Posting needs the site's login everywhere but the mock.
+        // Posting needs the site's login.
         assert_eq!(ao3.post_gate(false), Gate::Disabled { reason: "Sign in to post".to_string() });
         assert_eq!(sh.post_gate(true), Gate::Enabled);
-        assert_eq!(mock_rated::MockRatedSource::new().post_gate(false), Gate::Enabled);
     }
 
     #[tokio::test]
     async fn ao3_tag_pages_are_built_by_the_adapter() {
         let client = Arc::new(tokio::sync::RwLock::new(crate::source::ao3::AO3Client::new_direct().await.unwrap()));
-        let ao3 = ao3::AO3Source::new(client);
+        let ao3 = ao3::AO3Source::new(client.clone());
         assert_eq!(ao3.tag_url("Hurt/Comfort").as_deref(), Some("https://archiveofourown.org/tags/Hurt*s*Comfort/works"));
         assert_eq!(ao3.tag_url("Tom & Jerry").as_deref(), Some("https://archiveofourown.org/tags/Tom%20*a*%20Jerry/works"));
-        assert!(mock_rated::MockRatedSource::new().tag_url("x").is_none());
+        assert!(scribblehub::ScribbleHubSource::new(client).tag_url("x").is_none());
     }
 }

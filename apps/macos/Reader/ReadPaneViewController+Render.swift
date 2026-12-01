@@ -80,6 +80,9 @@ extension ReadPaneViewController {
 
         if renderInboxThread() { return }
 
+        // Statistics: the source picked in the list pane, in this pane.
+        if renderStatistics() { return }
+
         renderWork(requestOverlayOpID: &requestOverlayOpID)
     }
 
@@ -313,6 +316,21 @@ extension ReadPaneViewController {
         if case .inboxThread = renderedMode, let host = detailHost {
             host.rootView = AnyView(InboxThreadView(theme: theme, appState: appState))
         }
+        return true
+    }
+
+    private func renderStatistics() -> Bool {
+        guard model.section == .stats, model.selectedWork == nil else { return false }
+        if let source = model.statistics.selected {
+            toolbar.configure(title: source.name,
+                              sub: source.works == 1 ? "1 work in your library"
+                                                     : "\(source.works.formatted()) works in your library")
+        } else {
+            toolbar.configure(title: "", sub: nil)
+        }
+        toolbar.setLeading([])
+        toolbar.setTrailing([])
+        show(mode: .statistics)
         return true
     }
 

@@ -525,6 +525,35 @@ impl Source for WattpadSource {
     /// them, each with its replies when it has few enough to fetch along.
     /// The site pages by cursor: a page not reached before is walked to
     /// from the nearest one that was.
+    async fn fetch_replies(&self, _work: &ExternalRef, chapter: Option<u64>, comment_id: u64)
+        -> Result<Vec<crate::models::Comment>, AppError>
+    {
+        let Some(part) = chapter else {
+            return Err(AppError::NetworkError(format!("{NAME} keeps comments with each part of a story.")));
+        };
+        // Replies are asked for by the comment's own key, which the list
+        // it came in handed over.
+        let key = {
+            let held = self.comments.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            held.get(&comment_id).map(|(key, _)| key.clone())
+        };
+        let Some(key) = key else {
+            return Err(AppError::NetworkError("Check for new comments first, then load these replies.".to_string()));
+        };
+        let mut replies = Vec::new();
+        let mut cursor: Option<String> = None;
+        for request in 0..FEED_REQUESTS {
+            if request > 0 { crate::client::pacing::request_gap().await; }
+            let url = Self::comments_request("comments", &key, cursor.as_deref());
+            let answer = parse::parse_comments(&self.api(&url).await?, part, true)?;
+            self.remember_comments(&answer.comments);
+            replies.extend(answer.comments.into_iter().map(|r| r.comment));
+            cursor = answer.after;
+            if cursor.is_none() { break }
+        }
+        Ok(replies)
+    }
+
     async fn fetch_discussion(&self, _work: &ExternalRef, chapter: Option<u64>, page: u32) -> Result<CommentsPage, AppError> {
         let Some(part) = chapter else {
             return Err(AppError::NetworkError(format!(

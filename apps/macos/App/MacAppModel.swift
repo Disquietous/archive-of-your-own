@@ -31,6 +31,7 @@ final class MacAppModel {
     let author: AuthorProfileModel
     let subscriptionWorks: SubscriptionWorksModel
     let ops: OperationsModel
+    let statistics: StatisticsModel
 
     /// The app opens on Currently Reading — the primary use case.
     var section: Section = .reading
@@ -95,6 +96,7 @@ final class MacAppModel {
         self.subscriptionWorks = SubscriptionWorksModel(appState: appState)
         self.ops = OperationsModel(appState: appState, search: search, author: author,
                                    subscriptionWorks: subscriptionWorks)
+        self.statistics = StatisticsModel(appState: appState)
         self.paneReader = ReaderSession(appState: appState, theme: theme, layout: .pane)
         self.windows = WorkWindowRegistry(theme: theme, appState: appState)
         paneReader.host = self
@@ -204,6 +206,8 @@ final class MacAppModel {
         case .inbox:
             appState.loadCachedInbox()
             Task { await appState.checkInbox() }
+        case .stats:
+            statistics.show()
         default:
             break
         }

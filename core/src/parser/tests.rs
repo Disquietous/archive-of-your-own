@@ -1057,13 +1057,13 @@ mod comment_tests {
 fn html_to_blocks_resolves_relative_urls_against_the_page() {
     let html = r#"<p>See <a href="/chapter/2">next</a> and <a href="https://other.example/x">out</a>.</p>
                   <img src="../img/cover.png" alt="cover">"#;
-    let blocks = html_to_blocks(html, "https://rated.mock/story/1/chapter/1");
+    let blocks = html_to_blocks(html, "https://rated.example/story/1/chapter/1");
     let ContentBlock::Paragraph { text } = &blocks[0] else { panic!("paragraph first, got {blocks:?}") };
     let hrefs: Vec<&str> = text.iter().filter_map(|i| match i {
         InlineContent::Link { href, .. } => Some(href.as_str()), _ => None }).collect();
-    assert_eq!(hrefs, vec!["https://rated.mock/chapter/2", "https://other.example/x"]);
+    assert_eq!(hrefs, vec!["https://rated.example/chapter/2", "https://other.example/x"]);
     let ContentBlock::Image { src, .. } = &blocks[1] else { panic!("image second, got {blocks:?}") };
-    assert_eq!(src, "https://rated.mock/story/1/img/cover.png");
+    assert_eq!(src, "https://rated.example/story/1/img/cover.png");
 }
 
 #[test]
@@ -1071,7 +1071,7 @@ fn text_sitting_directly_in_a_div_is_a_paragraph() {
     // A site that writes its paragraphs as divs, with empty spacers.
     let html = "<div>\n<div>\u{a0}</div>\n<p></p>\n<div>The first <i>line</i>.</div>\n<p></p>\n\
                 <div>The second line.</div>\n<br>\n</div>Loose <b>tail</b><br>next<p>Last.</p>";
-    let blocks = html_to_blocks(html, "https://rated.mock/story/1/chapter/1");
+    let blocks = html_to_blocks(html, "https://rated.example/story/1/chapter/1");
     let plain: Vec<String> = blocks.iter().map(|b| match b {
         ContentBlock::Paragraph { text } => text.iter().map(|i| match i {
             InlineContent::Text { value } => value.clone(),

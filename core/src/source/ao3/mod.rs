@@ -13,10 +13,10 @@ use async_trait::async_trait;
 use tokio::sync::RwLock;
 
 use crate::error::AppError;
-use crate::models::{CommentsPage, ExternalRef, WorkSummary, SOURCE_AO3};
+use crate::models::{Comment, CommentsPage, ExternalRef, WorkSummary, SOURCE_AO3};
 
 use super::search::{SearchQuery, SearchSchema};
-use super::{DiscussionShape, FetchedWork, Gate, LinkTarget, ListedWork, ListingPage, Reaction, ReactionOutcome,
+use super::{DiscussionPost, DiscussionShape, FetchedWork, PostedDiscussion, Gate, LinkTarget, ListedWork, ListingPage, Reaction, ReactionOutcome,
             ReactionShape, Reachability, Source, SourceCapabilities, UpdatePage, UpdateTarget, UserPane, Vocabulary};
 
 pub mod client;
@@ -204,6 +204,21 @@ impl AO3Source {
     }
 }
 
+/// The newest (highest id) comment by `account` anywhere in `trees`.
+fn newest_by_account(trees: &[Comment], account: &str) -> Option<Comment> {
+    let mut best: Option<&Comment> = None;
+    fn walk<'a>(list: &'a [Comment], account: &str, best: &mut Option<&'a Comment>) {
+        for c in list {
+            if c.author.id.eq_ignore_ascii_case(account) && best.is_none_or(|b| c.id > b.id) {
+                *best = Some(c);
+            }
+            walk(&c.replies, account, best);
+        }
+    }
+    walk(trees, account, &mut best);
+    best.cloned()
+}
+
 #[async_trait]
 impl Source for AO3Source {
     fn capabilities(&self) -> &SourceCapabilities {
@@ -299,6 +314,63 @@ impl Source for AO3Source {
         }
     }
 
+    /// AO3 cuts a deep thread off behind "N more comments in this thread",
+    /// a link to the comment's own thread page — the only place the rest
+    /// are listed.
+    async fn fetch_replies(&self, _work: &ExternalRef, _chapter: Option<u64>, comment_id: u64)
+        -> Result<Vec<Comment>, AppError>
+    {
+        let trees = self.client.read().await.fetch_comment_subtree(comment_id).await?;
+        super::find_comment(&trees, comment_id).map(|c| c.replies)
+            .ok_or_else(|| AppError::NetworkError("AO3’s thread page doesn’t show that comment.".to_string()))
+    }
+
+    /// A comment on the work or one chapter, or a reply under a comment.
+    /// AO3 answers a post by sending the reader to a page of comments —
+    /// the chapter's, the whole work's (when the account reads works
+    /// entire), or the thread replied in — and does not name the new one:
+    /// it is the newest comment there by the posting account (AO3 ids are
+    /// sequential). Only that comment is returned.
+    async fn post_discussion(&self, work: &ExternalRef, post: &DiscussionPost) -> Result<PostedDiscussion, AppError> {
+        let refused = || AppError::NetworkError("AO3 didn’t accept the post. Try again.".to_string());
+        let client = self.client.read().await;
+        let base = crate::source::ao3::BASE_URL;
+        let listed = match post.parent {
+            Some(parent) => {
+                let page = client.post_reply(parent, &post.body).await?.ok_or_else(refused)?;
+                // The reply is posted. The page AO3 sent the reader to
+                // normally carries the parent; when it doesn't, the
+                // parent's own thread page is one fetch — and a failed
+                // read of it is not a failed post.
+                match super::find_comment(&page, parent) {
+                    Some(thread) => vec![thread],
+                    None => {
+                        crate::client::pacing::request_gap().await;
+                        client.fetch_comment_subtree(parent).await.ok()
+                            .and_then(|trees| super::find_comment(&trees, parent))
+                            .into_iter().collect()
+                    }
+                }
+            }
+            None => {
+                let number = Self::number(&work.external_id)?;
+                let (endpoint, controller, form_page) = match post.chapter {
+                    None => (format!("{base}/works/{number}/comments"), "works",
+                             format!("{base}/works/{number}?show_comments=true&view_adult=true")),
+                    Some(chapter_id) => (format!("{base}/chapters/{chapter_id}/comments"), "chapters",
+                             format!("{base}/works/{number}/chapters/{chapter_id}?show_comments=true&view_adult=true")),
+                };
+                let body = client.post_comment_direct(&endpoint, controller, &form_page, &post.body).await?
+                    .ok_or_else(refused)?;
+                crate::parser::parse_comments(&body).comments
+            }
+        };
+        let comment = post.account.as_deref()
+            .and_then(|account| newest_by_account(&listed, account))
+            .map(super::posted_alone);
+        Ok(PostedDiscussion { comment })
+    }
+
     /// The archive's login form, as the client has always sent it.
     async fn login(&self, username: &str, password: &str) -> Result<bool, AppError> {
         self.client.read().await.login(username, password).await
@@ -369,6 +441,40 @@ mod tests {
             user: ExternalRef::ao3("sample_user", "https://archiveofourown.org/users/sample_user"),
             pane,
         })
+    }
+
+    /// A post answers with the reader's new comment alone — never the
+    /// rest of the page the archive sent back.
+    #[tokio::test]
+    async fn a_post_returns_only_the_new_comment() {
+        use crate::mock_site::data::{chapter_id, WORKS};
+        let _g = crate::mock_site::tests::toggle_lock();
+        let client = AO3Client::new_direct().await.unwrap();
+        client.seed_credentials(Some("token".into()), Some("1".into()));
+        let source = AO3Source::new(Arc::new(RwLock::new(client)));
+        let work = AO3Source::work(&WORKS[2].id.to_string()).unwrap();
+        let post = |parent: Option<u64>, body: &str| DiscussionPost {
+            chapter: Some(chapter_id(2, 1)), parent, body: body.into(), account: Some("tester".into()),
+        };
+        crate::mock_site::set_enabled(true);
+        crate::mock_site::login("tester", "pw");
+        let before = source.fetch_discussion(&work, Some(chapter_id(2, 1)), 1).await;
+        let first = source.post_discussion(&work, &post(None, "Posted through the adapter")).await;
+        let reply = match before.as_ref().ok().and_then(|p| p.comments.first()) {
+            Some(parent) => Some((parent.id, source.post_discussion(&work, &post(Some(parent.id), "and a reply through it")).await)),
+            None => None,
+        };
+        crate::mock_site::set_enabled(false);
+        let before = before.unwrap();
+        assert!(!before.comments.is_empty(), "the chapter already has other readers' comments");
+        let first = first.unwrap().comment.expect("the new comment is picked out");
+        assert!(first.author.id.eq_ignore_ascii_case("tester"));
+        assert!(first.replies.is_empty());
+        assert!(super::super::find_comment(&before.comments, first.id).is_none(), "it is new");
+        let (parent, reply) = reply.unwrap();
+        let reply = reply.unwrap().comment.expect("the new reply is picked out");
+        assert!(reply.author.id.eq_ignore_ascii_case("tester") && reply.id != parent && reply.id != first.id);
+        assert!(reply.replies.is_empty());
     }
 
     #[tokio::test]
@@ -452,7 +558,7 @@ mod tests {
         assert_eq!(n("archiveofourown.org/works/123#main"), Some(123));
         assert_eq!(n("https://archiveofourown.org/works/123abc"), None);
         assert_eq!(n("https://archiveofourown.org/series/123"), None);
-        assert_eq!(n("https://rated.mock/story/1"), None);
+        assert_eq!(n("https://rated.example/story/1"), None);
     }
 }
 

@@ -36,6 +36,7 @@ pub(super) fn spawn_facts_worker(
     use crate::storage::library_query::FACTS_STALE;
     // A different database may have been open before this one.
     crate::storage::library_query::set_facts(None);
+    crate::storage::statistics::set_cached(None);
     handle.spawn(async move {
         loop {
             let Some(strong) = storage.upgrade() else { return };

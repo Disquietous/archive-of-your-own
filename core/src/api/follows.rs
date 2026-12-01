@@ -415,15 +415,16 @@ mod tests {
     }
 
     async fn sources() -> SourceRegistry {
-        let mut caps = crate::source::mock_rated::MockRatedSource::new().capabilities().clone();
+        // A direct client is a reqwest handle; nothing is sent here.
+        let client = Arc::new(tokio::sync::RwLock::new(AO3Client::new_direct().await.unwrap()));
+        let rated = crate::source::scribblehub::ScribbleHubSource::new(client.clone());
+        let mut caps = rated.capabilities().clone();
         caps.id = "nochecks".to_string();
         caps.name = "No Checks".to_string();
         caps.update_checks = false;
-        // A direct client is a reqwest handle; nothing is sent here.
-        let client = Arc::new(tokio::sync::RwLock::new(AO3Client::new_direct().await.unwrap()));
         SourceRegistry::new(vec![
             Arc::new(crate::source::ao3::AO3Source::new(client)),
-            Arc::new(crate::source::mock_rated::MockRatedSource::new()),
+            Arc::new(rated),
             Arc::new(NoChecks(caps)),
         ])
     }
@@ -440,7 +441,7 @@ mod tests {
         let ao3 = gates_for(&s, &sources, Some(stub(&s, SOURCE_AO3, "111")));
         assert_eq!(ao3.follow, Gate::Enabled);
         assert_eq!(ao3.subscribe, Gate::Disabled { reason: "Sign in to subscribe".to_string() });
-        let rated = gates_for(&s, &sources, Some(stub(&s, crate::source::mock_rated::SOURCE_ID, "1")));
+        let rated = gates_for(&s, &sources, Some(stub(&s, crate::source::scribblehub::SOURCE_ID, "1")));
         assert_eq!((rated.follow, rated.subscribe), (Gate::Enabled, Gate::Hidden));
         let unchecked = gates_for(&s, &sources, Some(stub(&s, "nochecks", "7")));
         assert_eq!((unchecked.follow, unchecked.subscribe), (Gate::Hidden, Gate::Hidden));
@@ -465,7 +466,7 @@ mod tests {
     async fn a_left_out_source_is_skipped_and_its_queue_items_parked() {
         let sources = sources().await;
         let s = Storage::open_in_memory("k").unwrap();
-        let rated_id = crate::source::mock_rated::SOURCE_ID;
+        let rated_id = crate::source::scribblehub::SOURCE_ID;
         let (ao3, rated) = (stub(&s, SOURCE_AO3, "111"), stub(&s, rated_id, "1"));
         let item = |t: FollowTarget| serde_json::json!({"kind": t.kind(), "target_id": s.follow_bridge_id(t), "name": "A Work"});
         s.set_check_queue(&serde_json::to_string(&vec![item(ao3), item(rated)]).unwrap()).unwrap();
@@ -501,7 +502,7 @@ mod tests {
         let Some(UpdateTarget::Author(r)) = update_target(&s, FollowTarget::Author(ao3)) else { panic!("an author") };
         assert_eq!((r.source.as_str(), r.external_id.as_str()), (SOURCE_AO3, "sample_user"));
         let other = s.record_user(&crate::models::AO3User {
-            source: crate::source::mock_rated::SOURCE_ID.to_string(), id: "51230".to_string(),
+            source: crate::source::scribblehub::SOURCE_ID.to_string(), id: "51230".to_string(),
             username: "Quill".to_string(), profile_url: None, avatar_url: None,
         }).unwrap();
         let Some(UpdateTarget::Author(r)) = update_target(&s, FollowTarget::Author(other)) else { panic!("an author") };

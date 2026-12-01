@@ -292,8 +292,16 @@ pub(super) fn diff_and_flag_works(
                 // Log every metric that differs so the What's New
                 // decision is auditable after the fact.
                 let date_changed = old.date_updated != w.date_updated;
-                let chapters_changed = old.chapter_count != w.chapter_count;
-                let words_changed = old.word_count != w.word_count;
+                // A figure the page does not state (no word count, a zero
+                // chapter count) is unknown, not changed: the stored value
+                // stays (`Storage::save_listed_work`), so comparing against
+                // it would flag the work on every check. Wattpad's listings
+                // carry no word count; only the story's own record does.
+                let chapters_changed = w.chapter_count != 0 && old.chapter_count != w.chapter_count;
+                let words_changed = match (old.word_count, w.word_count) {
+                    (Some(was), Some(now)) => was != now,
+                    _ => false,
+                };
                 let mut reasons: Vec<String> = Vec::new();
                 if date_changed {
                     reasons.push(format!(
@@ -671,5 +679,26 @@ mod listing_tests {
         assert_eq!(again.works[0].char_count, Some(10100));
         let other = save_listing_page(&s, &page("the-tide-ledger", 5000), HeldWorks::Keep).unwrap();
         assert_eq!(other.works[0].char_count, None);
+    }
+
+    /// An author's list that states no word count does not flag a work
+    /// whose own record gave the library one; a part added still does.
+    #[test]
+    fn a_listing_without_a_word_count_does_not_flag_a_fetched_work() {
+        use crate::source::wattpad::parse::{parse_listing, parse_story};
+        let s = Storage::open_in_memory("k").unwrap();
+        let (own, _) = parse_story(r#"{"id": "55001", "title": "The Tide Ledger", "user": {"name": "saltwick"}, "numParts": 2,
+            "lastPublishedPart": {"createDate": "2020-02-08 10:00:00"},
+            "parts": [{"id": 700101, "wordCount": 1200}, {"id": 700102, "wordCount": 800}]}"#).unwrap();
+        s.save_work(&own.summary).unwrap();
+        let listed = |parts: u32| -> Vec<WorkSummary> {
+            parse_listing(&format!(r#"{{"total": 1, "stories": [{{"id": "55001", "title": "The Tide Ledger", "user": {{"name": "saltwick"}},
+                "numParts": {parts}, "lastPublishedPart": {{"createDate": "2020-02-08 10:00:00"}}}}]}}"#), 0, 20)
+                .unwrap().works.into_iter().map(|l| l.summary).collect()
+        };
+        assert_eq!(listed(2)[0].word_count, None);
+        assert_eq!(diff_and_flag_works(&s, &listed(2), "author", "saltwick", false), (Vec::new(), 0));
+        let (flagged, _) = diff_and_flag_works(&s, &listed(3), "author", "saltwick", false);
+        assert_eq!(flagged, vec![("wattpad".to_string(), "55001".to_string())]);
     }
 }

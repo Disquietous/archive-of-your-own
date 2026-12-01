@@ -612,6 +612,43 @@ impl Storage {
         Ok(true)
     }
 
+    /// The replies fetched for one cached comment, filed under it on its
+    /// own work and chapter; the comment then has none left to load.
+    /// Answers the comment's (work row id, chapter id), or None when it
+    /// has never been cached.
+    pub fn save_replies_under(&self, source: &str, comment_id: u64, replies: &[Comment]) -> Result<Option<(u64, u64)>, AppError> {
+        let found: Option<(i64, i64, i64)> = self.conn.query_row(
+            "SELECT id, work_id, chapter_id FROM comments WHERE source = ?1 AND external_id = ?2",
+            params![source, comment_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(map_sql)?;
+        let Some((row, work_id, chapter_id)) = found else { return Ok(None) };
+        let tx = self.begin_tx()?;
+        for reply in replies {
+            self.save_comment_recursive(work_id as u64, chapter_id as u64, Some(row), reply)?;
+        }
+        self.conn.execute("UPDATE comments SET more_replies = 0 WHERE id = ?1", params![row]).map_err(map_sql)?;
+        tx.commit()?;
+        Ok(Some((work_id as u64, chapter_id as u64)))
+    }
+
+    /// File a just-posted reply under its cached parent, on the parent's
+    /// work and chapter. `source` is the site both belong to. False when
+    /// the parent has never been cached — there is no thread to put it in.
+    pub fn save_reply(&self, source: &str, parent_comment_id: u64, reply: &Comment) -> Result<bool, AppError> {
+        let parent: Option<(i64, i64, i64)> = self.conn.query_row(
+            "SELECT id, work_id, chapter_id FROM comments WHERE source = ?1 AND external_id = ?2",
+            params![source, parent_comment_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional().map_err(map_sql)?;
+        let Some((parent_row, work_id, chapter_id)) = parent else { return Ok(false) };
+        // The thread's chapter, not whatever the reply's page said of it.
+        let mut reply = reply.clone();
+        reply.chapter_id = None;
+        self.save_comment_recursive(work_id as u64, chapter_id as u64, Some(parent_row), &reply)?;
+        Ok(true)
+    }
+
     /// Row id of a cached comment by AO3 number.
     fn comment_row_id(&self, comment_id: u64) -> Result<Option<i64>, AppError> {
         self.conn.query_row(
@@ -655,9 +692,12 @@ impl Storage {
             split_author_byline(&comment.author.username).1.unwrap_or_default()
         };
 
-        // Whole-work pages name each comment's chapter; replies sit on
-        // their thread's chapter. A known id is never overwritten with 0.
-        let chapter_id = if chapter_id > 0 { chapter_id } else { comment.chapter_id.unwrap_or(0) };
+        // The chapter a comment names for itself wins over the list it
+        // was fetched for: the page a chapter post redirects to can show
+        // the whole work's comments, each tagged "on Chapter N". Replies
+        // sit on their thread's chapter. A known id is never overwritten
+        // with 0.
+        let chapter_id = comment.chapter_id.filter(|&id| id > 0).unwrap_or(chapter_id);
         let content_json = serde_json::to_string(&comment.content).map_err(map_json)?;
         // Comments belong to their work's source; a second source's
         // reviews must never be filed under AO3.
@@ -696,7 +736,13 @@ impl Storage {
                 comment.rating.map(|r| r as i64),
             ],
         ).map_err(map_sql)?;
-        let row_id = self.comment_row_id(comment.id)?;
+        // The row just written, at the comment's own source: ids are only
+        // unique per site.
+        let row_id: Option<i64> = self.conn.query_row(
+            "SELECT id FROM comments WHERE source = ?1 AND external_id = ?2",
+            params![source, comment.id.to_string()],
+            |row| row.get(0),
+        ).optional().map_err(map_sql)?;
 
         for reply in &comment.replies {
             self.save_comment_recursive(work_id, chapter_id, row_id, reply)?;

@@ -21,6 +21,7 @@ mod library;
 pub mod library_query;
 pub mod library_file;
 mod schema_v26;
+pub mod statistics;
 mod subscriptions;
 mod ao3_bookmarks_cache;
 mod app_bookmarks_cache;
